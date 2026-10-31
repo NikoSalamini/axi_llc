@@ -450,6 +450,9 @@ module axi_llc_top #(
   logic [Cfg.SetAssociativity-1:0] bist_res;
   logic                            bist_valid;
 
+  // Bloom-filter occupancy ("n"), for axi_llc_pkg::EnPerfCounterFilter
+  logic [15:0] bloom_usage;
+
   // global flush signals
   logic llc_isolate, llc_isolated, aw_unit_busy, ar_unit_busy, flush_recv;
 
@@ -747,8 +750,32 @@ endgenerate
     .r_unlock_gnt_o ( r_unlock_gnt ),
     .cnt_down_i     ( cnt_down     ),
     .bist_res_o     ( bist_res     ),
-    .bist_valid_o   ( bist_valid   )
+    .bist_valid_o   ( bist_valid   ),
+    .bloom_usage_o  ( bloom_usage  )
   );
+
+  // -----------------------------------------------------------------------
+  // Bloom-filter occupancy histogram (Patch 7 -- EnPerfCounterFilter)
+  // Simulation/sizing tool only: how many cycles was "n" (locks currently
+  // held) at each value 1..16, used to size BloomKHashes/BloomHashWidth
+  // against the measured false-positive-rate curve. Reuses the same
+  // sc_ext_start_i/sc_ext_stop_i pulses the stall_checker instances below
+  // already use.
+  // -----------------------------------------------------------------------
+  if (axi_llc_pkg::EnPerfCounterFilter) begin : gen_bloom_occupancy_histogram
+    logic [63:0] bloom_occupancy_bins [16];
+    bloom_occupancy_histogram #(
+      .NumBins        ( 32'd16 ),
+      .OccupancyWidth ( 32'd16 )
+    ) i_bloom_occupancy_histogram (
+      .clk_i,
+      .rst_ni,
+      .ext_start_i  ( sc_ext_start_i ),
+      .ext_stop_i   ( sc_ext_stop_i  ),
+      .occupancy_i  ( bloom_usage    ),
+      .bin_cycles_o ( bloom_occupancy_bins )
+    );
+  end
 
   // -----------------------------------------------------------------------
   // Per-partition round-robin arbiters  (Patch 3)

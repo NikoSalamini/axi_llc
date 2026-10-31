@@ -257,7 +257,7 @@ package axi_llc_pkg;
   /// When 1: axi_llc_partition_arbiter instances are inserted; descriptors from
   ///         different partitions are served in round-robin order.
   /// When 0: direct connections at every funnel point (original FCFS behaviour).
-  parameter bit EnPartArbiter      = 1'b1;
+  parameter bit EnPartArbiter      = 1'b0;
 
   /// Patch 4 — Per-partition per-ID read-miss counter.
   /// When 1: the 2^UseIdBits ID counters are replicated per partition so that
@@ -316,8 +316,106 @@ package axi_llc_pkg;
   /// (effectively 1) when `EnMultilaneFilter=0`. Must be >= 2 for the feature to have
   /// any effect; a value of 1 degenerates to (a slower, more complex version of) the
   /// single-slot behaviour.
-  parameter int unsigned NumHitMissLanes = 32'd4;
+  parameter int unsigned NumHitMissLanes = 32'd8;
   /** EXPERIMENTAL, CURRENTLY NOT WORKING **/
+
+  /// Patch 6 — Multi-lane eviction/refill AXI masters (`axi_llc_w_master`,
+  /// `axi_llc_r_master`).
+  ///
+  /// *** EXPERIMENTAL. NOT YET VERIFIED IN SIMULATION. Default OFF. ***
+  ///
+  /// Both `axi_llc_w_master` (the W/B half of `axi_llc_evict_unit`) and
+  /// `axi_llc_r_master` (the AR/R half of `axi_llc_refill_unit`) have a single
+  /// `busy_q` that holds exactly one descriptor from admission through to
+  /// downstream handoff. Concretely: `w_master` will not accept a new eviction
+  /// until the *previous* one's W beats are sent, its B response is received, AND
+  /// the completed descriptor has been accepted by whatever is downstream
+  /// (`desc_ready_i`) — even though, once B has been received, there is no AXI-
+  /// protocol reason it couldn't already start the next eviction's way-reads and W
+  /// beats while the finished one is merely waiting for a slow downstream consumer.
+  /// Same shape of problem for `r_master` and its R response. See
+  /// `cheshire/CLAUDE.md`, section "EnMultilaneHardwareUnits", for the full
+  /// reasoning, including why this is *not* implemented as free-form admission
+  /// lanes the way `EnMultilaneFilter` is.
+  ///
+  /// When 0 (default): both units behave exactly as before this patch — preserved
+  ///         verbatim in their own generate branch, not merely configured down.
+  ///
+  /// When 1: the core, single-context sequence in each unit (way-reads + W-beat
+  ///         streaming + B-response wait for `w_master`; way-writes driven by R
+  ///         beats for `r_master`) is UNCHANGED — it stays exactly as
+  ///         serialized/ordered as today, because the underlying AXI W and R
+  ///         channels are inherently exclusive here (both eviction and refill
+  ///         traffic share one fixed `AxReqId`, so AXI itself guarantees B/R
+  ///         responses return in the same order transactions were issued — there is
+  ///         nothing to parallelize there). What changes: as soon as a descriptor's
+  ///         core work finishes (B received for `w_master`, last R beat consumed for
+  ///         `r_master`, or immediately at admission for descriptors that need no
+  ///         evict/refill work at all), it is pushed into a small output FIFO
+  ///         (`NumHwUnitLanes` deep) instead of occupying the unit until downstream
+  ///         is ready. This frees the unit to admit and start working on the next
+  ///         descriptor immediately, decoupling "core work done" from "downstream
+  ///         handoff accepted" — the same idea as `EnMultilaneFilter`'s "ack
+  ///         immediately, park separately", but realized as a plain order-preserving
+  ///         FIFO rather than free-form lanes, since order preservation is free here
+  ///         (completions are already strictly ordered by the AXI channel itself) and
+  ///         a FIFO is simpler/lower-risk than reproducing `EnMultilaneFilter`'s
+  ///         arbiter machinery for no additional benefit.
+  ///
+  ///         Deliberately NOT done by this patch (kept for a possible later patch,
+  ///         to bound scope/risk): starting a *second* eviction's way-reads/W-beats
+  ///         before the first one's B response has arrived. That's a real, larger
+  ///         optimization but requires tracking multiple outstanding B responses
+  ///         against their originating descriptors and was judged higher-risk for
+  ///         the benefit, given B carries no data the descriptor needs — only ties
+  ///         up AXI protocol bookkeeping. Also NOT covered by this patch:
+  ///         `axi_llc_write_unit`/`axi_llc_read_unit` (coupled to the same lock
+  ///         unlock mechanism as `hit_miss`, would need a new unlock-request
+  ///         arbiter — out of scope here).
+  parameter bit EnMultilaneHardwareUnits = 1'b0;
+
+  /// Depth of the output FIFO added to `axi_llc_w_master`/`axi_llc_r_master` when
+  /// `EnMultilaneHardwareUnits=1` — how many completed descriptors can be parked
+  /// waiting for a slow downstream consumer before the unit itself has to stall
+  /// admitting new ones. Ignored (effectively 1, matching the original single-slot
+  /// depth) when `EnMultilaneHardwareUnits=0`.
+  parameter int unsigned NumHwUnitLanes = 32'd4;
+
+  /// Patch 7 — Bloom-filter occupancy histogram (simulation/sizing tool, not a
+  /// functional patch: default OFF, adds pure monitoring hardware with zero
+  /// effect on any datapath or timing-relevant control signal).
+  ///
+  /// When 1: `axi_llc_top` instantiates a histogram counter (see
+  ///         `cheshire/hw/bloom_occupancy_histogram.sv`) that, for each cycle,
+  ///         looks at "n" -- the total number of distinct locks currently held,
+  ///         summed across all active bloom-filter instances (one shared filter
+  ///         if `EnPartBloomFilter=0`, `MaxPartition+1` filters if `=1`) -- and
+  ///         bins that cycle into one of 16 counters, one per possible value of
+  ///         n from 1 to 16 (n=0 -- idle -- isn't counted; n>=16 saturates into
+  ///         the top bin). The result is a cycle-count histogram of filter
+  ///         occupancy over a measurement window, e.g. "n=1: 2000 cycles" means
+  ///         the system spent 2000 cycles with exactly one lock held. This is
+  ///         exactly "n" in the false-positive-rate formula
+  ///         `P = (1 - e^(-kn/m))^k` (k=`BloomKHashes`, m=`2**BloomHashWidth`)
+  ///         discussed at length while sizing those two parameters -- this
+  ///         histogram replaces guessing at a representative n with a measured
+  ///         distribution from a real run.
+  ///
+  ///         Reuses the *same* `sc_ext_start_i`/`sc_ext_stop_i` pulses the
+  ///         existing `stall_checker` instances in `axi_llc_top.sv` already
+  ///         use (themselves driven from `cheshire_soc.sv`'s `pulse_generator`,
+  ///         see the "pulse_generator.sv" section of cheshire/CLAUDE.md) --
+  ///         `ext_stop` also resets all 16 bins to 0, matching `stall_checker`'s
+  ///         own stop-clears-stats convention, so back-to-back measurement
+  ///         windows don't need a separate reset step.
+  ///
+  /// When 0 (default): nothing is instantiated. The plumbing that feeds this
+  ///         (`axi_llc_lock_box_bloom`'s `usage_o` port, `axi_llc_hit_miss`'s
+  ///         `bloom_usage_o` port) is left permanently wired regardless of this
+  ///         flag, since it's a free pass-through of a counter each `cb_filter`/
+  ///         `axi_llc_mp_cb_filter` instance already computes internally -- only
+  ///         the histogram module itself, the actual new hardware, is gated.
+  parameter bit EnPerfCounterFilter = 1'b1;
 
   // ---------------------------------------------------------------------------
   // Debug instrumentation flag

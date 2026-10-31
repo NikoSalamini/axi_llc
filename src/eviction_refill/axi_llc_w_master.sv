@@ -99,8 +99,7 @@ module axi_llc_w_master #(
   // flipflops
   desc_t         desc_d,       desc_q;               // flipflops to hold descriptor
   logic          busy_d,       busy_q;               // busy flag
-  logic          send_d,       send_q;               // b_beat was received
-  logic          load_desc,    load_busy, load_send; // flipflop load signals
+  logic          load_desc,    load_busy;            // flipflop load signals
   // internal signals to manage register and counter
   offset_t       block_offset;  // output of the counter, determines the block offset of eviction
   logic          load_cnt;      // load the counters
@@ -148,108 +147,230 @@ module axi_llc_w_master #(
     w_chan_mst_o.last = (curr_w_len == '0) ? 1'b1 : 1'b0;
   end
 
-  // descriptor output
-  assign desc_o = desc_q;
+  // =========================================================================
+  // gen_single_slot: EnMultilaneHardwareUnits == 0 (default). This is the
+  // original, pre-patch implementation, preserved byte-for-byte in its own
+  // generate branch so the default configuration is provably unaffected.
+  // =========================================================================
+  if (!axi_llc_pkg::EnMultilaneHardwareUnits) begin : gen_single_slot
+    logic send_d, send_q, load_send;
 
-  // control
-  always_comb begin : proc_control
-    // default flip flop assignments
-    desc_d            = desc_q;
-    load_desc         = 1'b0;
-    busy_d            = busy_q;
-    load_busy         = 1'b0;
-    send_d            = send_q;
-    load_send         = 1'b0;
-    // counter signals to manage the send status of an eviction
-    load_cnt          = 1'b0;
-    en_cnt_req        = 1'b0; // counts how many read requests remain to go to the ram
-    en_cnt_w_chan     = 1'b0; // counts how many w beats remain to send on the w channel
-    // handshaking signals
-    desc_ready_o      = 1'b0;
-    way_inp_valid_o   = 1'b0;
-    b_chan_ready_o    = 1'b0;
-    desc_valid_o      = 1'b0;
-    // flush descriptor output to cfg
-    flush_desc_recv_o = 1'b0;
+    // descriptor output
+    assign desc_o = desc_q;
 
-    // do different things depending on the state of the two flipflops `busy_q` and `send_q`
-    unique case ({busy_q, send_q})
-      2'b00 : begin // unit is idle, it can load a new descriptor
-        load_new_desc();
-      end
-      2'b01 : begin // unit wants to send the descriptor further, load a new one when possible
-        if (desc_q.flush) begin
-          // destroy the flush descriptor and go to idle state
-          flush_desc_recv_o = 1'b1;
-          send_d            = 1'b0;
-          load_send         = 1'b1;
+    // control
+    always_comb begin : proc_control
+      // default flip flop assignments
+      desc_d            = desc_q;
+      load_desc         = 1'b0;
+      busy_d            = busy_q;
+      load_busy         = 1'b0;
+      send_d            = send_q;
+      load_send         = 1'b0;
+      // counter signals to manage the send status of an eviction
+      load_cnt          = 1'b0;
+      en_cnt_req        = 1'b0; // counts how many read requests remain to go to the ram
+      en_cnt_w_chan     = 1'b0; // counts how many w beats remain to send on the w channel
+      // handshaking signals
+      desc_ready_o      = 1'b0;
+      way_inp_valid_o   = 1'b0;
+      b_chan_ready_o    = 1'b0;
+      desc_valid_o      = 1'b0;
+      // flush descriptor output to cfg
+      flush_desc_recv_o = 1'b0;
+
+      // do different things depending on the state of the two flipflops `busy_q` and `send_q`
+      unique case ({busy_q, send_q})
+        2'b00 : begin // unit is idle, it can load a new descriptor
           load_new_desc();
-        end else begin
-          desc_valid_o = 1'b1;
-          if (desc_ready_i) begin
-            // go to idle and load a potential new descriptor
-            send_d    = 1'b0;
-            load_send = 1'b1;
+        end
+        2'b01 : begin // unit wants to send the descriptor further, load a new one when possible
+          if (desc_q.flush) begin
+            // destroy the flush descriptor and go to idle state
+            flush_desc_recv_o = 1'b1;
+            send_d            = 1'b0;
+            load_send         = 1'b1;
             load_new_desc();
+          end else begin
+            desc_valid_o = 1'b1;
+            if (desc_ready_i) begin
+              // go to idle and load a potential new descriptor
+              send_d    = 1'b0;
+              load_send = 1'b1;
+              load_new_desc();
+            end
           end
         end
+        2'b10 : begin // conduct the requests towards the macros
+          if (!stop_req_gen) begin
+            way_inp_valid_o = 1'b1;
+            // request handshake occurs, update the block offset counter
+            if (way_inp_ready_i) begin
+              en_cnt_req = 1'b1;
+            end
+          end
+          // look for transfers on the w channel, pop from the FIFO indicates a transfer
+          if (fifo_pop) begin
+            en_cnt_w_chan = 1'b1;
+            // on popping of the last w beat, try to receive the b response
+            if(w_chan_mst_o.last) begin
+              b_chan_ready_o = 1'b1;
+              // depending if the b occurs this cycle go the the next states
+              send_d    = 1'b1;
+              load_send = 1'b1;
+              if (b_chan_valid_i) begin
+                // b response received, go to sending further the descriptor
+                busy_d    = 1'b0;
+                load_busy = 1'b1;
+              end
+            end
+          end
+        end
+        2'b11 : begin // wait for receiving of the b response, prevent deadlock
+          b_chan_ready_o = 1'b1;
+          if (b_chan_valid_i) begin
+            busy_d = 1'b0;
+            load_busy = 1'b1;
+          end
+        end
+        default: /*do nothing*/ ;
+      endcase
+    end
+
+    // this function loads a descriptor into the unit
+    function void load_new_desc();
+      desc_ready_o = 1'b1;
+      // transfer new descriptor in
+      if (desc_valid_i) begin
+        desc_d    = desc_i;
+        load_desc = 1'b1;
+        if (desc_i.evict) begin
+          // prepare the unit for evicting
+          busy_d    = 1'b1;
+          load_busy = 1'b1;
+          // load the block offset
+          load_cnt  = 1'b1; // load the counters with the values
+        end else begin
+          // send the descriptor along
+          send_d    = 1'b1;
+          load_send = 1'b1;
+        end
       end
-      2'b10 : begin // conduct the requests towards the macros
+    endfunction : load_new_desc
+
+    `FFLARN(send_q, send_d, load_send, '0, clk_i, rst_ni) // send descriptor along
+
+  // =========================================================================
+  // gen_multi_lane: EnMultilaneHardwareUnits == 1. EXPERIMENTAL, see
+  // axi_llc_pkg.sv and cheshire/CLAUDE.md ("EnMultilaneHardwareUnits") for the
+  // design rationale. The core EVICT+RESP sequence below is IDENTICAL to
+  // gen_single_slot's states 2'b10/2'b11 combined (way-reads + W-beat
+  // streaming + B-response wait) -- still fully serialized, since the AXI W/B
+  // channels are inherently ordered here (shared AxReqId). The only change:
+  // once that core sequence finishes (or immediately at admission, for a
+  // descriptor needing no eviction), the descriptor is pushed into an output
+  // FIFO instead of occupying the unit until downstream is ready, freeing
+  // `busy_q` for the next admission right away.
+  // =========================================================================
+  end else begin : gen_multi_lane
+    logic  out_fifo_ready, out_push;
+    desc_t out_push_data;
+    logic  can_finish; // may we push the just-completed descriptor now?
+
+    always_comb begin : proc_control
+      desc_d            = desc_q;
+      load_desc         = 1'b0;
+      busy_d            = busy_q;
+      load_busy         = 1'b0;
+      load_cnt          = 1'b0;
+      en_cnt_req        = 1'b0;
+      en_cnt_w_chan     = 1'b0;
+      desc_ready_o      = 1'b0;
+      way_inp_valid_o   = 1'b0;
+      b_chan_ready_o    = 1'b0;
+      flush_desc_recv_o = 1'b0;
+      out_push          = 1'b0;
+      out_push_data     = desc_q;
+      can_finish        = 1'b0;
+
+      if (busy_q) begin
+        // identical to gen_single_slot's states 2'b10/2'b11, just without a
+        // separate `send_q` -- completion is decided by whether the descriptor
+        // is a flush (destroy, no FIFO needed) or needs to be pushed (needs
+        // `out_fifo_ready`).
         if (!stop_req_gen) begin
           way_inp_valid_o = 1'b1;
-          // request handshake occurs, update the block offset counter
           if (way_inp_ready_i) begin
             en_cnt_req = 1'b1;
           end
         end
-        // look for transfers on the w channel, pop from the FIFO indicates a transfer
         if (fifo_pop) begin
           en_cnt_w_chan = 1'b1;
-          // on popping of the last w beat, try to receive the b response
-          if(w_chan_mst_o.last) begin
-            b_chan_ready_o = 1'b1;
-            // depending if the b occurs this cycle go the the next states
-            send_d    = 1'b1;
-            load_send = 1'b1;
-            if (b_chan_valid_i) begin
-              // b response received, go to sending further the descriptor
+          if (w_chan_mst_o.last) begin
+            can_finish     = desc_q.flush | out_fifo_ready;
+            b_chan_ready_o = can_finish;
+            if (b_chan_valid_i && can_finish) begin
               busy_d    = 1'b0;
               load_busy = 1'b1;
+              if (desc_q.flush) begin
+                flush_desc_recv_o = 1'b1;
+              end else begin
+                out_push      = 1'b1;
+                out_push_data = desc_q;
+              end
+            end
+          end
+        end
+      end else begin
+        // admission
+        desc_ready_o = 1'b1; // tentative, overridden below for the non-evict path
+        if (desc_valid_i) begin
+          if (desc_i.evict) begin
+            desc_d    = desc_i;
+            load_desc = 1'b1;
+            busy_d    = 1'b1;
+            load_busy = 1'b1;
+            load_cnt  = 1'b1;
+          end else begin
+            // no eviction needed: destroy immediately if flush, else push
+            // straight to the output FIFO -- needs room now.
+            if (desc_i.flush) begin
+              flush_desc_recv_o = 1'b1;
+            end else begin
+              desc_ready_o = out_fifo_ready;
+              if (out_fifo_ready) begin
+                out_push      = 1'b1;
+                out_push_data = desc_i;
+              end
             end
           end
         end
       end
-      2'b11 : begin // wait for receiving of the b response, prevent deadlock
-        b_chan_ready_o = 1'b1;
-        if (b_chan_valid_i) begin
-          busy_d = 1'b0;
-          load_busy = 1'b1;
-        end
-      end
-      default: /*do nothing*/ ;
-    endcase
-  end
-
-  // this function loads a descriptor into the unit
-  function void load_new_desc();
-    desc_ready_o = 1'b1;
-    // transfer new descriptor in
-    if (desc_valid_i) begin
-      desc_d    = desc_i;
-      load_desc = 1'b1;
-      if (desc_i.evict) begin
-        // prepare the unit for evicting
-        busy_d    = 1'b1;
-        load_busy = 1'b1;
-        // load the block offset
-        load_cnt  = 1'b1; // load the counters with the values
-      end else begin
-        // send the descriptor along
-        send_d    = 1'b1;
-        load_send = 1'b1;
-      end
     end
-  endfunction : load_new_desc
+
+    // Output FIFO: decouples "core work done" from "downstream handoff
+    // accepted". Order-preserving by construction (plain FIFO), which is
+    // exactly what's needed here since B responses (and therefore
+    // completions) are already strictly ordered by the AXI channel itself --
+    // no arbiter/reordering logic required, unlike EnMultilaneFilter's lanes.
+    stream_fifo #(
+      .FALL_THROUGH ( 1'b1                          ),
+      .DEPTH        ( axi_llc_pkg::NumHwUnitLanes   ),
+      .T            ( desc_t                        )
+    ) i_out_fifo (
+      .clk_i,
+      .rst_ni,
+      .flush_i    ( 1'b0           ),
+      .testmode_i ( test_i         ),
+      .usage_o    ( /*not used*/   ),
+      .data_i     ( out_push_data  ),
+      .valid_i    ( out_push       ),
+      .ready_o    ( out_fifo_ready ),
+      .data_o     ( desc_o         ),
+      .valid_o    ( desc_valid_o   ),
+      .ready_i    ( desc_ready_i   )
+    );
+  end
 
   fifo_v3 #(
     .FALL_THROUGH ( 1'b1          ),  // FIFO is in fall-through mode
@@ -304,7 +425,6 @@ module axi_llc_w_master #(
   // Flip-flop with load-enable and asynchronous active-low reset
   `FFLARN(desc_q, desc_d, load_desc, '0, clk_i, rst_ni) // descriptor
   `FFLARN(busy_q, busy_d, load_busy, '0, clk_i, rst_ni) // unit busy flag
-  `FFLARN(send_q, send_d, load_send, '0, clk_i, rst_ni) // send descriptor along
 
   // pragma translate_off
   `ifndef VERILATOR

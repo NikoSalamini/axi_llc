@@ -106,7 +106,14 @@ module axi_llc_hit_miss #(
   input  cnt_t     cnt_down_i,
   // bist aoutput
   output way_ind_t bist_res_o,
-  output logic     bist_valid_o
+  output logic     bist_valid_o,
+  /// Total number of distinct locks currently held, summed across all active
+  /// bloom-filter instances ("n" in the false-positive-rate formula
+  /// `P = (1 - e^(-kn/m))^k`). Always driven (cheap -- each filter already
+  /// computes its own usage internally); consumed only when
+  /// `axi_llc_pkg::EnPerfCounterFilter=1` instantiates the occupancy histogram
+  /// in `cheshire_soc.sv`. See cheshire/CLAUDE.md ("EnPerfCounterFilter").
+  output logic [15:0] bloom_usage_o
 );
   `include "common_cells/registers.svh"
   localparam int unsigned IndexBase   = Cfg.ByteOffsetLength + Cfg.BlockOffsetLength;
@@ -192,6 +199,7 @@ module axi_llc_hit_miss #(
   logic  [NumLanes-1:0][PIDWidthBF-1:0] lane_patid_bf;
   logic  [NumLanes-1:0]                lane_locked;
   logic  [NoPartsBF-1:0][NumLanes-1:0] locked_part_lane;
+  logic  [NoPartsBF-1:0][axi_llc_pkg::BloomHashWidth-1:0] bloom_usage_part;
 
   for (genvar p = 0; unsigned'(p) < NoPartsBF; p++) begin : gen_lock_box
     axi_llc_lock_box_bloom #(
@@ -211,8 +219,20 @@ module axi_llc_hit_miss #(
       .w_unlock_gnt_o ( w_unlock_gnt_part[p]                                ),
       .r_unlock_i     ( r_unlock_i                                          ),
       .r_unlock_req_i ( r_unlock_req_i & (r_uf_patid_bf == PIDWidthBF'(p))  ),
-      .r_unlock_gnt_o ( r_unlock_gnt_part[p]                                )
+      .r_unlock_gnt_o ( r_unlock_gnt_part[p]                                ),
+      .usage_o        ( bloom_usage_part[p]                                 )
     );
+  end
+
+  // Total occupancy across all active filter instances -- with
+  // EnPartBloomFilter=0 (NoPartsBF==1) this is just that one filter's own
+  // usage; with EnPartBloomFilter=1 it's the system-wide total across
+  // partitions. See axi_llc_pkg::EnPerfCounterFilter.
+  always_comb begin
+    bloom_usage_o = '0;
+    for (int unsigned p = 0; p < NoPartsBF; p++) begin
+      bloom_usage_o += 16'(bloom_usage_part[p]);
+    end
   end
 
   for (genvar l = 0; unsigned'(l) < NumLanes; l++) begin : gen_lane_locked_select
@@ -562,6 +582,41 @@ endgenerate
     logic                  cand_valid;
     logic [LaneIdxW-1:0]   cand_idx;
 
+    // ---------------------------------------------------------------------
+    // Same-AXI-ID admission-order tracking.
+    //
+    // The lock only protects data hazards (same physical slot); it says
+    // nothing about AXI's same-ID response-ordering requirement. Without
+    // this, a younger lane with an unlocked line can dispatch ahead of an
+    // older, still-parked lane that shares its AXI ID -- its response would
+    // then return to the CPU/manager before the older one's, violating
+    // same-ID ordering. `older_q[j][l]` = "lane j was admitted strictly
+    // before lane l, and was still busy at that moment" -- maintained
+    // incrementally at each admission (see the two admission sites below),
+    // fully overwritten (row and column) whenever a lane is reused, so a
+    // previous occupant's history can never leak into a new one's.
+    // `id_blocked[l]` then disqualifies lane l from the completion arbiter
+    // whenever an older, still-busy, same-ID (and same read/write
+    // direction -- AR and AW/W are independent AXI namespaces) lane exists.
+    // This is intentionally a static per-lane check, not a FIFO: it adds no
+    // new lookup-port/arbiter machinery, just NumLanes**2 small comparators.
+    // ---------------------------------------------------------------------
+    logic [NumLanes-1:0][NumLanes-1:0] older_q, older_d;
+    logic [NumLanes-1:0]               id_blocked;
+
+    always_comb begin
+      for (int unsigned l = 0; l < NumLanes; l++) begin
+        id_blocked[l] = 1'b0;
+        for (int unsigned j = 0; j < NumLanes; j++) begin
+          if (j != l && lane_q[j].busy && older_q[j][l] &&
+              (lane_q[j].desc.a_x_id == lane_q[l].desc.a_x_id) &&
+              (lane_q[j].desc.rw     == lane_q[l].desc.rw)) begin
+            id_blocked[l] = 1'b1;
+          end
+        end
+      end
+    end
+
     // per-lane bloom-filter lookup data: continuously reflects each lane's own
     // (possibly not-yet-resolved) descriptor. Only lanes with lookup_done=1 are
     // ever selected by the completion arbiter below, so a not-yet-resolved lane's
@@ -597,7 +652,8 @@ endgenerate
     // dispatch this cycle -- this bounds the arbiter's fairness/liveness so a
     // repeatedly-stalled candidate cannot monopolize it. See design write-up.
     for (genvar l = 0; unsigned'(l) < NumLanes; l++) begin : gen_cand_req
-      assign cand_req[l] = lane_q[l].busy & lane_q[l].lookup_done & ~lane_locked[l];
+      assign cand_req[l] = lane_q[l].busy & lane_q[l].lookup_done & ~lane_locked[l]
+                          & ~id_blocked[l];
     end
 
     rr_arb_tree #(
@@ -628,6 +684,7 @@ endgenerate
       end
       owner_valid_d = owner_valid_q;
       owner_idx_d   = owner_idx_q;
+      older_d       = older_q;
 
       ready_o      = 1'b0;
       miss_valid_o = 1'b0;
@@ -678,28 +735,45 @@ endgenerate
         // the original ready_o semantics, just gated on "tag store free"
         // instead of "the single slot free".
         //
-        // The non-SPM branch also requires `!owner_valid_q`: tag_store has an
-        // internal fast path that can accept a new Lookup request the very
-        // same cycle it hands off a clean-hit response (see
-        // axi_llc_tag_store.sv, the nested `res_valid && res_ready` case) --
-        // the single-slot design relies on exactly that overlap, and it is
-        // safe there because there is only ever one context (`desc_q`).  With
-        // multiple lanes it is NOT safe: the response for the *current* owner
-        // only becomes externally visible (`store_res_valid`) one cycle later
-        // (the output spill register adds a stage), so presenting a new
-        // request before that arrives would let a second lane's admission
-        // overwrite `owner_idx_q` before the first lane's response has been
-        // consumed in step (1) above -- corrupting whichever lane happens to
-        // be `owner_idx_q` when that stale response finally arrives. Waiting
-        // for `!owner_valid_q` gives up that one-cycle pipelining opportunity
-        // but guarantees at most one request is ever in flight between this
-        // unit and the tag store, exactly as in the original design.
+        // The non-SPM branch requires `!owner_valid_q || store_res_valid`.
+        // The unsafe window (see the original bug this replaced) is
+        // specifically the cycle *before* a pending owner's response becomes
+        // externally visible: tag_store's own internal fast path can accept a
+        // new Lookup the same cycle it internally resolves a clean hit (see
+        // axi_llc_tag_store.sv, the nested `res_valid && res_ready` case),
+        // but that internal event happens one cycle *before* `store_res_valid`
+        // rises here (the output spill register adds a stage) -- presenting a
+        // new admission on that earlier cycle would let it overwrite
+        // `owner_idx_q` before the current owner's response is consumed in
+        // step (1), corrupting whichever lane happens to be `owner_idx_q`
+        // when the stale response finally arrives. That window is `owner_valid_q
+        // && !store_res_valid`, which this condition never admits into.
+        // The moment `store_res_valid` actually rises, though, admitting a new
+        // lookup is provably safe: since nothing was offered on the preceding
+        // cycle (this same reasoning, one cycle earlier), tag_store's fast
+        // path was never exercised, so its internal `busy_q` has already
+        // fallen to 0 by the time `store_res_valid` rises externally --
+        // tag_store is genuinely idle, not mid-pipeline, and takes the
+        // ordinary `!busy_q` admission path. This recovers the same-cycle
+        // "ack current owner, admit next lookup" pipelining the original
+        // single-slot design relies on, without reopening the corruption
+        // window: the only newly-admitted cycle is the one where the
+        // previous owner's response is being consumed in this exact same
+        // always_comb evaluation, never before it.
         //////////////////////////////////////////////////////////////////////
         if (valid_i && free_found) begin
           if (desc_temp.spm) begin
             ready_o          = 1'b1;
             lane_d[free_idx] = '{busy: 1'b1, lookup_done: 1'b1, desc: desc_temp};
-          end else if (!owner_valid_q) begin
+            // Record free_idx's admission-order relative to every other
+            // currently-busy lane (see id_blocked above).
+            for (int unsigned j = 0; j < NumLanes; j++) begin
+              if (j != free_idx) begin
+                older_d[j][free_idx] = lane_q[j].busy;
+                older_d[free_idx][j] = 1'b0;
+              end
+            end
+          end else if (!owner_valid_q || store_res_valid) begin
             if (CachePartition) begin
               store_req = store_req_t'{
                 mode:      desc_temp.flush ? axi_llc_pkg::Flush : axi_llc_pkg::Lookup,
@@ -726,6 +800,13 @@ endgenerate
               lane_d[free_idx] = '{busy: 1'b1, lookup_done: 1'b0, desc: desc_temp};
               owner_valid_d    = 1'b1;
               owner_idx_d      = free_idx;
+              // Same admission-order bookkeeping as the SPM path above.
+              for (int unsigned j = 0; j < NumLanes; j++) begin
+                if (j != free_idx) begin
+                  older_d[j][free_idx] = lane_q[j].busy;
+                  older_d[free_idx][j] = 1'b0;
+                end
+              end
             end
           end
         end
@@ -781,6 +862,7 @@ endgenerate
     `FFLARN(init_q, init_d, load_init, '0, clk_i, rst_ni)
     `FFARN(owner_valid_q, owner_valid_d, 1'b0, clk_i, rst_ni)
     `FFARN(owner_idx_q, owner_idx_d, '0, clk_i, rst_ni)
+    `FFARN(older_q, older_d, '0, clk_i, rst_ni)
 
   end
 

@@ -62,7 +62,13 @@ module axi_llc_lock_box_bloom #(
   /// Unlock request from the read unit is valid.
   input  logic  r_unlock_req_i,
   /// We are ready to accept an unlock from the read unit.
-  output logic  r_unlock_gnt_o
+  output logic  r_unlock_gnt_o,
+  /// Live occupancy of this filter instance ("n" in the false-positive-rate
+  /// formula `P = (1 - e^(-kn/m))^k`) -- how many distinct locks are currently
+  /// held. Pass-through of the underlying `cb_filter`/`axi_llc_mp_cb_filter`'s
+  /// own `filter_usage_o`, for `axi_llc_pkg::EnPerfCounterFilter` (see
+  /// axi_llc_hit_miss.sv / cheshire/CLAUDE.md).
+  output logic [axi_llc_pkg::BloomHashWidth-1:0] usage_o
 );
   localparam int unsigned DataWidth = Cfg.SetAssociativity + Cfg.IndexLength;
 
@@ -155,6 +161,12 @@ module axi_llc_lock_box_bloom #(
   localparam int unsigned HashWidth = (DataWidth > axi_llc_pkg::BloomHashWidth) ?
                                       axi_llc_pkg::BloomHashWidth : (DataWidth - 1);
 
+  logic [HashWidth-1:0] filter_usage;
+  // Zero-extend into the fixed-width `usage_o` port (HashWidth is only ever
+  // narrower than axi_llc_pkg::BloomHashWidth in the rare clamped-DataWidth
+  // corner case above).
+  assign usage_o = axi_llc_pkg::BloomHashWidth'(filter_usage);
+
   if (NumLookupPorts == 32'd1) begin : gen_single_port_filter
     // Default / non-experimental path: unmodified common_cells `cb_filter`, exactly
     // as before `EnMultilaneFilter` was added.
@@ -179,7 +191,7 @@ module axi_llc_lock_box_bloom #(
       .decr_valid_i   ( decr_valid ),
       // status signals
       .filter_clear_i  ( 1'b0  ),
-      .filter_usage_o  (       ),
+      .filter_usage_o  ( filter_usage ),
       .filter_full_o   ( full  ),
       .filter_empty_o  (       ),
       .filter_error_o  ( error )
@@ -205,7 +217,7 @@ module axi_llc_lock_box_bloom #(
       .decr_data_i    ( decr_data  ),
       .decr_valid_i   ( decr_valid ),
       .filter_clear_i  ( 1'b0  ),
-      .filter_usage_o  (       ),
+      .filter_usage_o  ( filter_usage ),
       .filter_full_o   ( full  ),
       .filter_empty_o  (       ),
       .filter_error_o  ( error )
