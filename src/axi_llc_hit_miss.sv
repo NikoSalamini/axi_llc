@@ -582,6 +582,11 @@ endgenerate
     logic                  cand_valid;
     logic [LaneIdxW-1:0]   cand_idx;
 
+    // dispatch hold: a presented, not yet accepted descriptor stays on its output
+    logic                  hold_q, hold_d;
+    logic [LaneIdxW-1:0]   hold_idx_q, hold_idx_d;
+    logic                  hold_miss_q, hold_miss_d;
+
     // ---------------------------------------------------------------------
     // Same-AXI-ID admission-order tracking.
     //
@@ -813,8 +818,35 @@ endgenerate
 
         //////////////////////////////////////////////////////////////////////
         // (3) Dispatch the arbiter's chosen, unlocked, resolved lane.
+        //
+        // Stream rule: once hit_valid_o/miss_valid_o is raised, the same
+        // descriptor must stay on the same output until it is accepted. The
+        // round-robin arbiter above moves on every cycle (gnt_i tied high), so a
+        // descriptor that was presented but not accepted is held here
+        // (`hold_q`): same lane, same output (hit or miss), no re-evaluation of
+        // the miss-counter stall / to_miss routing. While a lane is held nothing
+        // else is dispatched, so its lock and counter conditions can only clear;
+        // keeping the decision taken when it was first presented stays correct.
+        // Without this hold the merge unit's stream_xbar saw valid withdrawn and
+        // data changing without a handshake under back-pressure (2026-12-20 fix).
         //////////////////////////////////////////////////////////////////////
-        if (cand_valid) begin
+        if (hold_q) begin
+          desc_o = lane_q[hold_idx_q].desc;
+          if (CachePartition) begin
+            desc_o.index_partition = lane_q[hold_idx_q].desc.flush ?
+              lane_q[hold_idx_q].desc.a_x_addr[IndexBase+:Cfg.IndexLength] :
+              lane_q[hold_idx_q].desc.index_partition;
+          end
+          if (lane_q[hold_idx_q].desc.spm &&
+              |(lane_q[hold_idx_q].desc.way_ind & (~spm_lock_i))) begin
+            desc_o.x_resp = axi_pkg::RESP_SLVERR;
+          end
+          hit_valid_o  = ~hold_miss_q;
+          miss_valid_o =  hold_miss_q;
+          if ((hit_valid_o && hit_ready_i) || (miss_valid_o && miss_ready_i)) begin
+            lane_d[hold_idx_q].busy = 1'b0;
+          end
+        end else if (cand_valid) begin
           desc_o = lane_q[cand_idx].desc;
           if (CachePartition) begin
             desc_o.index_partition = lane_q[cand_idx].desc.flush ?
@@ -858,11 +890,19 @@ endgenerate
       end
     end
 
+    // dispatch hold (see step (3)): presented but not accepted this cycle
+    assign hold_d      = (hit_valid_o & ~hit_ready_i) | (miss_valid_o & ~miss_ready_i);
+    assign hold_idx_d  = hold_q ? hold_idx_q : cand_idx;
+    assign hold_miss_d = miss_valid_o;
+
     `FFARN(lane_q, lane_d, '{default: '0}, clk_i, rst_ni)
     `FFLARN(init_q, init_d, load_init, '0, clk_i, rst_ni)
     `FFARN(owner_valid_q, owner_valid_d, 1'b0, clk_i, rst_ni)
     `FFARN(owner_idx_q, owner_idx_d, '0, clk_i, rst_ni)
     `FFARN(older_q, older_d, '0, clk_i, rst_ni)
+    `FFARN(hold_q, hold_d, 1'b0, clk_i, rst_ni)
+    `FFARN(hold_idx_q, hold_idx_d, '0, clk_i, rst_ni)
+    `FFARN(hold_miss_q, hold_miss_d, 1'b0, clk_i, rst_ni)
 
   end
 

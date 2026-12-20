@@ -60,7 +60,12 @@ module axi_llc_index_assigner #(
 
     case (RemapHash)
       axi_llc_pkg::Modulo: begin
-        index_partition_o = index_i % size + start_index;
+        if (axi_llc_pkg::EnPow2PartitionMask) begin
+          // Patch 8: power-of-two sizes (software contract), so the modulo is a mask
+          index_partition_o = (index_i & index_t'(size - 1)) + start_index;
+        end else begin
+          index_partition_o = index_i % size + start_index;
+        end
       end
 
       axi_llc_pkg::Mulsft: begin

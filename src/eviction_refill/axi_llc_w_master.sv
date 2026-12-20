@@ -276,12 +276,19 @@ module axi_llc_w_master #(
     logic  out_fifo_ready, out_push;
     desc_t out_push_data;
     logic  can_finish; // may we push the just-completed descriptor now?
+    // all W beats of the eviction are sent, waiting for the B response
+    // (gen_single_slot's state 2'b11). The B response always arrives after the
+    // last W handshake, so it must be waited for in its own state: accepting B
+    // only in the cycle of the last W beat deadlocks the unit.
+    logic  b_wait_d, b_wait_q, load_b_wait;
 
     always_comb begin : proc_control
       desc_d            = desc_q;
       load_desc         = 1'b0;
       busy_d            = busy_q;
       load_busy         = 1'b0;
+      b_wait_d          = b_wait_q;
+      load_b_wait       = 1'b0;
       load_cnt          = 1'b0;
       en_cnt_req        = 1'b0;
       en_cnt_w_chan     = 1'b0;
@@ -293,11 +300,9 @@ module axi_llc_w_master #(
       out_push_data     = desc_q;
       can_finish        = 1'b0;
 
-      if (busy_q) begin
-        // identical to gen_single_slot's states 2'b10/2'b11, just without a
-        // separate `send_q` -- completion is decided by whether the descriptor
-        // is a flush (destroy, no FIFO needed) or needs to be pushed (needs
-        // `out_fifo_ready`).
+      if (busy_q && !b_wait_q) begin
+        // identical to gen_single_slot's state 2'b10: read the line from the
+        // way and stream it on the W channel
         if (!stop_req_gen) begin
           way_inp_valid_o = 1'b1;
           if (way_inp_ready_i) begin
@@ -307,18 +312,26 @@ module axi_llc_w_master #(
         if (fifo_pop) begin
           en_cnt_w_chan = 1'b1;
           if (w_chan_mst_o.last) begin
-            can_finish     = desc_q.flush | out_fifo_ready;
-            b_chan_ready_o = can_finish;
-            if (b_chan_valid_i && can_finish) begin
-              busy_d    = 1'b0;
-              load_busy = 1'b1;
-              if (desc_q.flush) begin
-                flush_desc_recv_o = 1'b1;
-              end else begin
-                out_push      = 1'b1;
-                out_push_data = desc_q;
-              end
-            end
+            b_wait_d    = 1'b1;
+            load_b_wait = 1'b1;
+          end
+        end
+      end else if (busy_q) begin
+        // wait for the B response. Completion is decided by whether the
+        // descriptor is a flush (destroy, no FIFO needed) or needs to be
+        // pushed (needs `out_fifo_ready`).
+        can_finish     = desc_q.flush | out_fifo_ready;
+        b_chan_ready_o = can_finish;
+        if (b_chan_valid_i && can_finish) begin
+          busy_d      = 1'b0;
+          load_busy   = 1'b1;
+          b_wait_d    = 1'b0;
+          load_b_wait = 1'b1;
+          if (desc_q.flush) begin
+            flush_desc_recv_o = 1'b1;
+          end else begin
+            out_push      = 1'b1;
+            out_push_data = desc_q;
           end
         end
       end else begin
@@ -370,6 +383,8 @@ module axi_llc_w_master #(
       .valid_o    ( desc_valid_o   ),
       .ready_i    ( desc_ready_i   )
     );
+
+    `FFLARN(b_wait_q, b_wait_d, load_b_wait, '0, clk_i, rst_ni) // waiting for the B response
   end
 
   fifo_v3 #(

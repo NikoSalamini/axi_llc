@@ -244,7 +244,7 @@ package axi_llc_pkg;
   /// When 1: each partition has its own write-miss counter so a write miss in
   ///         partition P does not stall write hits in partition Q.
   /// When 0: single shared write counter (original behaviour).
-  parameter bit EnPartWriteCounter = 1'b1;
+  parameter bit EnPartWriteCounter = 1'b0;
 
   /// Patch 2 — Per-partition bloom filter (lock-box).
   /// When 1: each partition has its own counting bloom filter; the locked signal
@@ -264,7 +264,7 @@ package axi_llc_pkg;
   ///         two transactions with the same lower ID bits but from different
   ///         partitions never share a counter.
   /// When 0: single flat array of 2^UseIdBits counters (original behaviour).
-  parameter bit EnPartReadCounter  = 1'b1;
+  parameter bit EnPartReadCounter  = 1'b0;
 
   /** EXPERIMENTAL, CURRENTLY NOT WORKING **/
   /// Patch 5 — Multi-slot hit/miss admission with a multi-lookup-port bloom filter
@@ -308,7 +308,7 @@ package axi_llc_pkg;
   ///         design write-up, the specific correctness properties this was reasoned
   ///         through for, and — importantly — what has *not* been verified by
   ///         simulation and must be checked before this is trusted in real use.
-  parameter bit EnMultilaneFilter = 1'b1;
+  parameter bit EnMultilaneFilter = 1'b0;
 
   /// Number of concurrent admission lanes in `axi_llc_hit_miss` when
   /// `EnMultilaneFilter=1` (also the number of parallel lookup ports instantiated in
@@ -316,7 +316,7 @@ package axi_llc_pkg;
   /// (effectively 1) when `EnMultilaneFilter=0`. Must be >= 2 for the feature to have
   /// any effect; a value of 1 degenerates to (a slower, more complex version of) the
   /// single-slot behaviour.
-  parameter int unsigned NumHitMissLanes = 32'd8;
+  parameter int unsigned NumHitMissLanes = 32'd4;
   /** EXPERIMENTAL, CURRENTLY NOT WORKING **/
 
   /// Patch 6 — Multi-lane eviction/refill AXI masters (`axi_llc_w_master`,
@@ -416,6 +416,45 @@ package axi_llc_pkg;
   ///         `axi_llc_mp_cb_filter` instance already computes internally -- only
   ///         the histogram module itself, the actual new hardware, is gated.
   parameter bit EnPerfCounterFilter = 1'b1;
+
+  /// Patch 8 — Power-of-two partition sizes: index remap with a bit mask.
+  /// When 1: the Modulo remap computes `index & (size - 1)` instead of
+  ///         `index % size`, removing the runtime divider from the burst cutter
+  ///         (the critical path of every configuration). SOFTWARE CONTRACT: every
+  ///         partition size and the shared (leftover) size must be a power of two;
+  ///         otherwise the mapping is wrong. For power-of-two sizes it is exactly
+  ///         equivalent to the modulo.
+  /// When 0: original `index % size`.
+  parameter bit EnPow2PartitionMask = 1'b0;
+
+  /// Patch 9 — Per-partition miss credits.
+  /// When 1: the miss-path arbiter (`axi_llc_partition_arbiter` between hit/miss
+  ///         and evict unit; instantiated for this patch even if EnPartArbiter=0)
+  ///         only forwards a partition's miss descriptors while that partition has
+  ///         fewer than `PartMissCredits` misses in flight (between entering the
+  ///         evict unit and leaving the refill unit), so one partition cannot fill
+  ///         the evict/refill path and the DRAM port with its misses.
+  /// When 0: no limit.
+  parameter bit EnPartMissCredits = 1'b0;
+  /// Misses in flight allowed per partition when EnPartMissCredits=1 (>= 1).
+  parameter int unsigned PartMissCredits = 32'd2;
+
+  /// Patch 10 — Strict-priority partition arbitration.
+  /// When 1: every `axi_llc_partition_arbiter` serves the non-empty partition
+  ///         queue with the LOWEST partition id first (patid 0 highest priority)
+  ///         instead of round-robin; the selection is locked while the output is
+  ///         valid and not accepted. Higher patids can starve under sustained load
+  ///         from lower ones (by design: protects the low patids).
+  /// When 0: round-robin (original).
+  parameter bit EnPartPriorityArb = 1'b0;
+
+  /// Patch 11 — Smaller partition arbiters.
+  /// Number of per-partition queues in each `axi_llc_partition_arbiter`.
+  /// 0 (default): MaxPartition+1 queues (one per partition id, original).
+  /// N > 0: N queues; partition ids >= N-1 share the last queue. Sizing the
+  ///         arbiters to the partitions actually used cuts their area roughly
+  ///         proportionally (each queue is a FIFO of full descriptors).
+  parameter int unsigned PartArbNumQueues = 32'd0;
 
   // ---------------------------------------------------------------------------
   // Debug instrumentation flag
